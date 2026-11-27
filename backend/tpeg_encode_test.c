@@ -1,6 +1,7 @@
 /*
  * tpeg_encode_test.c — host round-trip test for tpeg_encode.
- * Builds a stream from a few real HERE incidents (fixed OpenLR fixtures) and
+ * Builds a stream from a few HERE-shaped incidents (OpenLR fixtures whose
+ * anchor points were moved to Zagreb; the shapes are real HERE ones) and
  * writes it to a file, which backend/tools/tpeg_parse.py then validates.
  *
  *   cc -std=c99 -I. tpeg_encode_test.c tpeg_encode.c -o /tmp/tpeg_enc_test
@@ -66,28 +67,16 @@ static here_flow_t mkflow_tmc(double speed_ms, double free_ms, double jam,
     return fl;
 }
 
-/* Attach a sub-segment (metric range with its own flow) to a TMC flow item,
- * exercising the native-style multi-section FlowVector path. */
-static void add_subseg(here_flow_t *fl, double length_m, double jam,
-                       double speed_ms, double free_ms) {
-    if (fl->n_subseg >= HERE_MAX_SUBSEG) return;
-    here_subseg_t *g = &fl->subseg[fl->n_subseg++];
-    g->length = length_m;
-    g->jam_factor = jam;
-    g->speed = speed_ms;
-    g->free_flow = free_ms;
-}
-
 int main(int argc, char **argv) {
     const char *out = argc > 1 ? argv[1] : "/tmp/out.tpg";
 
     here_incident_t incs[5];
     incs[0] = mk("disabledVehicle", 0,
-        "CD4BEAA6OQpStiLanQAJBQQAAfwACgUEAOA4ACn/GX4ACQUEAAGOAHABFTYl9QAJBQQAASkACgUEANYPAIFfTg==");
+        "CD4BEAA6OQtGOyC1zgAJBQQAAfwACgUEAOA4ACn/GX4ACQUEAAGOAHABFTYl9QAJBQQAASkACgUEANYPAIFfTg==");
     incs[1] = mk("construction", 1,
-        "CCkBEAAlJApMNyKmpQAJBQQDAxQACgUEA4EuAABxAIoACQUEAwOUADAKCg==");
+        "CCkBEAAlJAs/vCCB1gAJBQQDAxQACgUEA4EuAABxAIoACQUEAwOUADAKCg==");
     incs[2] = mk("construction", 0,
-        "CCkBEAAlJApAICK84wAJBQQCA1AACgUEAoVwAAOw/vkACQUEAgPPADAAAA==");
+        "CCkBEAAlJAszpSCYFAAJBQQCA1AACgUEAoVwAAOw/vkACQUEAgPPADAAAA==");
     /* TMC-referenced (real HERE Czech shape: cc=2, ltn=25). */
     incs[3] = mk_tmc("roadClosure", 1, 2, 25, 23023, 0, 1);
     incs[4] = mk_tmc("construction", 0, 2, 25, 46372, 1, 6);
@@ -95,7 +84,7 @@ int main(int argc, char **argv) {
     here_flow_t flows[6];
     /* OLR-only flow is skipped (unit cannot resolve OpenLR line locations). */
     flows[0] = mkflow(18.61111, 0.0,
-        "CFABEABMSwpDNiK8XgAJBQQCA/8ACgUEAodzAP+o/3kACQUEAQMvAHACBKIAgQAJBQQCA0kACgUEAsZsAAhA5AkACQUEAQNuAAoFBAGBeAAAAA==");
+        "CFABEABMSws2uyCXjwAJBQQCA/8ACgUEAodzAP+o/3kACQUEAQMvAHACBKIAgQAJBQQCA0kACgUEAsZsAAhA5AkACQUEAQNuAAoFBAGBeAAAAA==");
     /* dir 0 segments 7251,7252,7253 -- with chaining disabled
      * (TPEG_FLOW_CHAIN_EMIT_MAX=1) each is emitted as its own extent=1 point. */
     flows[1] = mkflow_tmc(25.0, 27.78, 0.5, 6452.0, 2, 25, 7251, 0, 1); /* free   */
@@ -104,9 +93,10 @@ int main(int argc, char **argv) {
     /* dir 1 segments 7252,7253 -- also emitted individually as extent=1. */
     flows[4] = mkflow_tmc(20.0, 25.00, 1.0, 6452.0, 2, 25, 7252, 1, 1);
     flows[5] = mkflow_tmc(15.0, 25.00, 2.0,  127.0, 2, 25, 7253, 1, 1);
-    /* Sub-segments are still parsed by here_source; keep one to exercise the
-     * parser helper. */
-    add_subseg(&flows[1], 226.0, 0.0, 13.89, 13.61);
+    const here_flow_t *items[6];
+    for (int i = 0; i < 6; ++i) items[i] = &flows[i];
+    traffic_focus_t focus;
+    focus_init_position(&focus, 45.8130, 15.9775);
 
     tpeg_enc_t e;
     if (tpeg_enc_init(&e)) { fprintf(stderr, "init failed\n"); return 1; }
@@ -117,7 +107,7 @@ int main(int argc, char **argv) {
         printf("incident %d (%s closed=%d) -> %s\n", i, incs[i].type,
                incs[i].road_closed, rc == 0 ? "written" : "skipped");
     }
-    int fw = tpeg_enc_add_flows(&e, gen, 1, flows, 6);
+    int fw = tpeg_enc_add_flow_items(&e, gen, 1, items, 6, &focus);
     printf("flows: %d chain message(s) written from 6 segments\n", fw);
     tpeg_enc_finish(&e);
 

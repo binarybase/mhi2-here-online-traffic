@@ -3,6 +3,7 @@
  * online-traffic decoder accepts, built from HERE Traffic API v7 incidents.
  */
 #include "tpeg_encode.h"
+#include "util.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -103,32 +104,6 @@ static int varint_to(unsigned char *out, unsigned int v) {
 }
 
 /* ---- base64 decode (standard + url alphabet, ignores padding/whitespace) - */
-
-static int b64val(int c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+' || c == '-') return 62;
-    if (c == '/' || c == '_') return 63;
-    return -1;
-}
-
-/* Returns number of bytes written to out (<= outmax), or -1 on overflow. */
-static int b64decode(const char *s, unsigned char *out, int outmax) {
-    int acc = 0, nbits = 0, olen = 0;
-    for (; *s; ++s) {
-        int v = b64val((unsigned char)*s);
-        if (v < 0) continue;          /* skip '=', newlines, etc. */
-        acc = (acc << 6) | v;
-        nbits += 6;
-        if (nbits >= 8) {
-            nbits -= 8;
-            if (olen >= outmax) return -1;
-            out[olen++] = (unsigned char)((acc >> nbits) & 0xff);
-        }
-    }
-    return olen;
-}
 
 /* ---- TPEG2-OLR line-reference offset-tail normaliser --------------------- */
 /* Read a base-128 big-endian varint; returns byte count consumed or -1. */
@@ -257,11 +232,10 @@ static unsigned char cause_code(const here_incident_t *inc) {
 }
 
 /* FNV-1a 32-bit hash of a string (used to derive stable messageIDs). */
+/* FNV-1a message id (never 0). */
 static unsigned int hash_str(const char *p) {
-    unsigned int h = 2166136261u;
-    for (; *p; ++p) { h ^= (unsigned char)*p; h *= 16777619u; }
-    if (h == 0) h = 1;
-    return h;
+    unsigned int h = fnv1a32(FNV32_INIT, p, strlen(p));
+    return h ? h : 1;
 }
 
 /* Stable messageID for a HERE incident. Uses the OpenLR reference (unique per
@@ -341,7 +315,7 @@ static void flush_tfp_frame(tpeg_enc_t *e);
 /* Per-frame flow message cap: the component-frame messageCount is one byte, so
  * a single SCID=2 frame holds at most 255 messages. 250 leaves headroom. When
  * more flow than this is emitted, emit_flow_message flushes the current frame
- * and starts a new SCID=2 frame; tpeg_enc_add_flows flushes the TEC frame first
+ * and starts a new SCID=2 frame; tpeg_enc_add_flow_items flushes the TEC frame first
  * so the ordering stays SNI, SCID1(TEC), SCID2(TFP)+ (never TFP before TEC). */
 #define TPEG_FLOW_FRAME_MSGS 250
 
@@ -496,7 +470,7 @@ int tpeg_enc_add_incident(tpeg_enc_t *e, unsigned int gen_time,
          * buffer bounds") and discards the entire TEC stream. Strip HERE's inner
          * LRC_OLR wrapper so we emit coordinate-first content like native. */
         unsigned char olr[HERE_OLR_MAX];
-        int olrn = b64decode(inc->olr, olr, (int)sizeof olr);
+        int olrn = b64_decode(inc->olr, olr, (int)sizeof olr);
         if (olrn < 3 || olrn > 0x7d) return -1;     /* keep container len < 0x80 */
 
         unsigned char *olrp = olr;
@@ -583,22 +557,14 @@ static int emit_flow_message(tpeg_enc_t *e, unsigned int id, unsigned char versi
     return e->error ? -1 : 0;
 }
 
-/* Real-time flow (TPEG2-TFP, AID 7 / SCID 2). One HERE flow segment becomes one
- * TFP message: a FlowMatrix (comp 06) holding a FlowVector (comp 07) with one or
- * more FlowVectorSections, plus a TMC LocationReferencing container (comp 02).
- *
- * Native TomTom flow carries MULTIPLE FlowVectorSections per message (count 3..7,
- * each with its own LOS/speed/travel-time). HERE gives the same granularity via
- * currentFlow.subSegments[] — metric sub-ranges of the TMC location. So when >=2
- * sub-segments are present we emit one section per sub-segment (spatialResolution
- * 0x03 = 100 m, the sub-segment length in 100 m units as the spatial offset),
- * mirroring native's multi-section structure. Otherwise we keep the single
- * whole-location section at TMC resolution (the byte-exact form already validated
- * on-device).
+/* Real-time flow (TPEG2-TFP, AID 7 / SCID 2). Each message is a FlowMatrix
+ * (comp 06) holding a FlowVector (comp 07) with one FlowVectorSection per run
+ * of equal LevelOfService, plus a TMC LocationReferencing container (comp 02);
+ * tpeg_enc_add_flow_chain builds them.
  *
  * Byte layout (lengths are base-128 varints, single byte while <128; validated
  * against the native TomTom stream, see /memories/repo/tpeg-capture.md):
- *   06 L6 | A6 startTime(4=0) optSel(00) spatialRes(00 TMCLoc | 03 100m)
+ *   06 L6 | A6 startTime(4=0) optSel(00) spatialRes(00 = TMC locations)
  *         | 07 L7 | A7 timeOffset(00) count(N)
  *                 | N× [ spatialOffset statusSel(70) LOS avgSpeed ffTT(varint) sectionSel(00) ]
  *                 | trailer(00)
@@ -615,136 +581,6 @@ static unsigned char los_from_jam(double jf) {
     else if (jf < 8.0)  return 0x04;   /* queuing traffic    */
     else if (jf < 10.0) return 0x05;   /* stationary traffic */
     else                return 0x06;   /* no traffic flow    */
-}
-
-int tpeg_enc_add_flow(tpeg_enc_t *e, unsigned int gen_time,
-                      unsigned char version, const here_flow_t *fl) {
-    if (e->error) return -1;
-    if (!fl->has_tmc) return -1;
-
-    /* Section source: HERE sub-segments (multi) or the whole location (single). */
-    here_subseg_t whole;
-    const here_subseg_t *segs;
-    int nsec, multi;
-
-    if (fl->n_subseg >= 2) {
-        segs  = fl->subseg;
-        nsec  = fl->n_subseg;
-        if (nsec > HERE_MAX_SUBSEG) nsec = HERE_MAX_SUBSEG;
-        multi = 1;
-    } else {
-        whole.length     = fl->length;
-        whole.jam_factor = fl->jam_factor;
-        whole.speed      = fl->speed;
-        whole.free_flow  = fl->free_flow;
-        segs  = &whole;
-        nsec  = 1;
-        multi = 0;
-    }
-
-    /* TMC extent (clamped): single-section spatialOffset and comp02 LRC extent. */
-    int ext = fl->tmc_extent;
-    if (ext < 1)  ext = 1;
-    if (ext > 30) ext = 30;
-
-    /* Build the concatenated FlowVectorSection bytes. */
-    unsigned char sec[HERE_MAX_SUBSEG * 10];
-    int sn = 0, i;
-    for (i = 0; i < nsec; i++) {
-        const here_subseg_t *s = &segs[i];
-        double jf = s->jam_factor;
-        unsigned char los;
-        int spd_kmh;
-        unsigned int ff_tt = 0, off;
-        unsigned char ff_vb[5];
-        int ff_n;
-
-        /* LevelOfService (tfp003) from HERE jamFactor 0..10 (Table 16). */
-        if      (jf < 2.0)  los = 0x01;   /* free traffic       */
-        else if (jf < 4.0)  los = 0x02;   /* heavy traffic      */
-        else if (jf < 6.0)  los = 0x03;   /* slow traffic       */
-        else if (jf < 8.0)  los = 0x04;   /* queuing traffic    */
-        else if (jf < 10.0) los = 0x05;   /* stationary traffic */
-        else                los = 0x06;   /* no traffic flow    */
-
-        /* averageSpeed (IntUnTi, km/h) from HERE speed (m/s). */
-        spd_kmh = (int)(s->speed * 3.6 + 0.5);
-        if (spd_kmh < 0)   spd_kmh = 0;
-        if (spd_kmh > 254) spd_kmh = 254;
-
-        /* freeFlowTravelTime (IntUnLoMB, seconds) = length / free-flow speed. */
-        if (s->free_flow > 0.1 && s->length > 0.0) {
-            double v = s->length / s->free_flow + 0.5;
-            if (v < 0.0)     v = 0.0;
-            if (v > 65535.0) v = 65535.0;
-            ff_tt = (unsigned int)v;
-        }
-
-        /* spatialOffset (per-section span): 100 m units for multi-section from
-         * sub-segment length; TMC extents for the single-section case. */
-        if (multi) {
-            off = (unsigned int)(s->length / 100.0 + 0.5);
-            if (off < 1) off = 1;
-        } else {
-            off = (unsigned int)ext;
-        }
-
-        ff_n = varint_to(ff_vb, ff_tt);
-        sn += varint_to(sec + sn, off);          /* spatialOffset (varint)      */
-        sec[sn++] = 0x70;                        /* statusSel: LOS+avgSpeed+ffTT */
-        sec[sn++] = los;                         /* LevelOfService              */
-        sec[sn++] = (unsigned char)spd_kmh;      /* averageSpeed (km/h)         */
-        memcpy(sec + sn, ff_vb, (size_t)ff_n); sn += ff_n;  /* freeFlowTravelTime */
-        sec[sn++] = 0x00;                        /* sectionSelector: no optionals */
-    }
-
-    /* Size the nested components (varint lengths; single byte while < 128). */
-    unsigned char spatialRes = multi ? 0x03 : 0x00;   /* 0x03=100 m, 0x00=TMCLoc */
-    int a7 = 1 + 1 + sn + 1;                  /* timeOffset+count+sections+trailer  */
-    int l7 = varint_len((unsigned int)a7) + a7;
-    int a6 = 6;                              /* startTime(4)+optSel+spatialRes     */
-    int c7 = 1 + varint_len((unsigned int)l7) + l7;   /* comp07 tag+len+body       */
-    int l6 = varint_len((unsigned int)a6) + a6 + c7;
-
-    unsigned char rest[256];
-    int r = 0;
-
-    /* comp 06 FlowMatrix */
-    rest[r++] = 0x06;
-    r += varint_to(rest + r, (unsigned int)l6);
-    r += varint_to(rest + r, (unsigned int)a6);
-    rest[r++] = 0x00; rest[r++] = 0x00; rest[r++] = 0x00; rest[r++] = 0x00; /* startTime = 0 */
-    rest[r++] = 0x00;                        /* optSelector: no duration       */
-    rest[r++] = spatialRes;                  /* spatialResolution              */
-    /* comp 07 FlowVector (nested inside FlowMatrix) */
-    rest[r++] = 0x07;
-    r += varint_to(rest + r, (unsigned int)l7);
-    r += varint_to(rest + r, (unsigned int)a7);
-    rest[r++] = 0x00;                        /* timeOffset = 0 (current status) */
-    rest[r++] = (unsigned char)nsec;         /* count = number of sections      */
-    memcpy(rest + r, sec, (size_t)sn); r += sn;
-    rest[r++] = 0x00;                        /* trailer: no spatialResolutionVec */
-
-    /* comp 02 TMC LocationReferencing (identical to the incident TMC path). */
-    {
-        unsigned char loc_hi = (unsigned char)((fl->tmc_loc >> 8) & 0xff);
-        unsigned char loc_lo = (unsigned char)(fl->tmc_loc & 0xff);
-        unsigned char cc     = (unsigned char)(fl->tmc_cc & 0xff);
-        unsigned char ltn    = (unsigned char)(fl->tmc_ltn & 0xff);
-        unsigned char flags  = (unsigned char)(0x10 | (fl->tmc_dir ? 0x40 : 0));
-        rest[r++] = 0x02; rest[r++] = 0x0a; rest[r++] = 0x00; rest[r++] = 0x02;
-        rest[r++] = 0x07; rest[r++] = 0x06; rest[r++] = loc_hi; rest[r++] = loc_lo;
-        rest[r++] = cc; rest[r++] = ltn; rest[r++] = flags; rest[r++] = (unsigned char)ext;
-    }
-
-    /* Stable messageID from the TMC tuple; the "F" prefix keeps flow ids
-     * disjoint from incident ids ("T"), so flow and incidents never collide. */
-    {
-        char key[40];
-        snprintf(key, sizeof key, "F%d,%d,%d,%d",
-                 fl->tmc_cc, fl->tmc_ltn, fl->tmc_loc, fl->tmc_dir);
-        return emit_flow_message(e, hash_str(key), version, gen_time, rest, r);
-    }
 }
 
 /* Longest chain of consecutive TMC segments emitted as one message. Native
@@ -870,9 +706,9 @@ static int tpeg_enc_add_flow_chain(tpeg_enc_t *e, unsigned int gen_time,
             j++;
         }
 
-        spd_kmh = (int)(min_speed * 3.6 + 0.5);   /* slowest step = worst case  */
-        if (spd_kmh < 0)   spd_kmh = 0;
-        if (spd_kmh > 254) spd_kmh = 254;
+        /* slowest step = worst case; clamped before the cast (NaN -> 0) */
+        double kmh = min_speed * 3.6 + 0.5;
+        spd_kmh = kmh >= 254.0 ? 254 : kmh > 0.0 ? (int)kmh : 0;
 
         unsigned int ff_tt = 0;
         if (ff_sum > 0.0) {
@@ -950,20 +786,20 @@ static int flow_chain_cmp(const void *pa, const void *pb) {
 }
 
 /* One same-road chain of HERE flow segments (indices into the sorted ord[]). */
-typedef struct { int start, count, extent; double dist2; } flow_run_t;
+typedef struct { int start, count, extent; double cost; } flow_run_t;
 
-/* qsort: nearest chain (to the car) first. Only one SCID=2 flow frame fits
- * (msgCount is one byte, native emits a single frame), so when candidate chains
- * outnumber the budget we spend it on the roads closest to the vehicle — the
- * ones on the visible map — exactly as native TomTom prioritises nearby flow.
- * Chains without a decoded coordinate (dist2 < 0) sort last. */
+/* qsort: most relevant chain first (focus_cost_km: the visible map, then the
+ * route, then ahead of the car). The flow budget (TPEG_FLOW_MSG_MAX, the
+ * envelope's byte budget) is spent in this order, exactly as native TomTom
+ * prioritises flow near the vehicle. Chains without a decoded coordinate
+ * (cost < 0) sort last. */
 static int flow_run_cmp(const void *pa, const void *pb) {
     const flow_run_t *a = (const flow_run_t *)pa;
     const flow_run_t *b = (const flow_run_t *)pb;
-    int au = (a->dist2 < 0.0), bu = (b->dist2 < 0.0);
-    if (au != bu) return au - bu;              /* known-distance chains first  */
-    if (a->dist2 < b->dist2) return -1;
-    if (a->dist2 > b->dist2) return  1;
+    int au = (a->cost < 0.0), bu = (b->cost < 0.0);
+    if (au != bu) return au - bu;              /* known-position chains first  */
+    if (a->cost < b->cost) return -1;
+    if (a->cost > b->cost) return  1;
     return a->start - b->start;
 }
 
@@ -979,9 +815,9 @@ static int flow_run_cmp(const void *pa, const void *pb) {
  * stretch is covered, referenced from the matching end. Runs longer than
  * TPEG_FLOW_CHAIN_MAX are split into consecutive sub-chains. Returns the number
  * of messages written. */
-int tpeg_enc_add_flows(tpeg_enc_t *e, unsigned int gen_time,
-                       unsigned char version, const here_flow_t *flows, int n,
-                       double ref_lat, double ref_lon) {
+int tpeg_enc_add_flow_items(tpeg_enc_t *e, unsigned int gen_time,
+                            unsigned char version, const here_flow_t *const *items, int n,
+                            const traffic_focus_t *focus) {
     if (e->error || n <= 0) return 0;
 
     /* Flush any pending TEC (incident) messages as their SCID=1 frame BEFORE
@@ -995,7 +831,7 @@ int tpeg_enc_add_flows(tpeg_enc_t *e, unsigned int gen_time,
     if (!ord) return 0;
 
     int m = 0, i;
-    for (i = 0; i < n; i++) if (flows[i].has_tmc) ord[m++] = &flows[i];
+    for (i = 0; i < n; i++) if (items[i]->has_tmc) ord[m++] = items[i];
     if (m == 0) { free(ord); return 0; }
     qsort(ord, (size_t)m, sizeof(*ord), flow_chain_cmp);
 
@@ -1009,9 +845,6 @@ int tpeg_enc_add_flows(tpeg_enc_t *e, unsigned int gen_time,
      * the member count at TPEG_FLOW_CHAIN_MAX. */
     flow_run_t *runs = (flow_run_t *)malloc(sizeof(*runs) * (size_t)m);
     if (!runs) { free(ord); return 0; }
-    /* Equirectangular scale for cheap distance-squared comparison (ordering
-     * only, no need for a true metric): dx is compressed by cos(latitude). */
-    double coslat = cos(ref_lat * (3.14159265358979323846 / 180.0));
     int nruns = 0;
     i = 0;
     while (i < m) {
@@ -1039,27 +872,28 @@ int tpeg_enc_add_flows(tpeg_enc_t *e, unsigned int gen_time,
         runs[nruns].start  = i;
         runs[nruns].count  = j - i;
         runs[nruns].extent = (ord[j-1]->tmc_loc - ord[i]->tmc_loc) / run_step + 1;
-        /* Nearest member's distance-squared to the car (equirectangular). Chains
-         * with no OLR-decoded coordinate get -1 and sort last. */
+        /* The most relevant member's cost. Chains with no OLR-decoded
+         * coordinate get -1 and sort last. */
         {
             double best = -1.0;
             int q;
             for (q = i; q < j; q++) {
                 if (!ord[q]->has_coord) continue;
-                double dx = (ord[q]->lon - ref_lon) * coslat;
-                double dy = (ord[q]->lat - ref_lat);
-                double d2 = dx * dx + dy * dy;
-                if (best < 0.0 || d2 < best) best = d2;
+                double c = focus_cost_km(focus, ord[q]->lat, ord[q]->lon);
+                if (best < 0.0 || c < best) best = c;
             }
-            runs[nruns].dist2 = best;
+            runs[nruns].cost = best;
         }
         nruns++;
         i = j;
     }
 
-    /* Pass 2: emit nearest chains first, within the flow message budget and the
-     * envelope's 16-bit length budget, so the visible map is covered. */
+    /* Pass 2: emit the most relevant chains first, within the flow message
+     * budget and the envelope's 16-bit length budget, so the visible map is
+     * always covered. */
     qsort(runs, (size_t)nruns, sizeof(*runs), flow_run_cmp);
+    e->flow_chains = nruns;
+    e->flow_cost_cut = 0.0;
 
     int written = 0, ri;
     for (ri = 0; ri < nruns; ri++) {
@@ -1083,8 +917,10 @@ int tpeg_enc_add_flows(tpeg_enc_t *e, unsigned int gen_time,
         } else {                                    /* dir 1 : primary = highest */
             for (k = 0; k < run; k++) chain[k] = ord[s + run - 1 - k];
         }
-        if (tpeg_enc_add_flow_chain(e, gen_time, version, chain, run) == 0)
+        if (tpeg_enc_add_flow_chain(e, gen_time, version, chain, run) == 0) {
             written++;
+            e->flow_cost_cut = runs[ri].cost;
+        }
     }
 
     free(runs);

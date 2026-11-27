@@ -22,9 +22,22 @@ public:
     // Get the underlying socket fd (for poll).
     virtual int socket_fd() const = 0;
 
+    // Why connect() failed (DNS, TCP, CA bundle, or handshake error with
+    // mbedTLS verify flags); "" after a successful connect().
+    virtual const char* error() const = 0;
+
     // Close connection and free resources.
     virtual void close() = 0;
 };
 
 // Factory — implemented in tls_mbedtls.cpp.
 TlsStream* tls_stream_create();
+
+// Like tls_stream_create(), but the TLS handshake verifies the server chain
+// against the PEM CA bundle at ca_bundle_path (parsed once, then cached) and
+// the certificate name against the host passed to connect(). connect() fails
+// if the bundle has no usable certificate or verification fails.
+TlsStream* tls_stream_create_verified(const char* ca_bundle_path);
+
+// Fill mbedTLS's lazily built tables. Call once before starting threads.
+void tls_init();

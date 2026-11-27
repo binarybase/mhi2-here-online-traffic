@@ -29,6 +29,7 @@
 
 #include <stddef.h>
 #include "here_source.h"
+#include "traffic_focus.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,6 +54,10 @@ typedef struct {
     size_t         flen;
     size_t         fcap;
     int            fcount;  /* messages pending in the current TFP frame       */
+    /* Diagnostics of the last tpeg_enc_add_flows*: candidate chains, and the
+     * focus cost of the last chain that fit the budget (0 if none did). */
+    int            flow_chains;
+    double         flow_cost_cut;
 } tpeg_enc_t;
 
 /* Initialise an encoder. Returns 0 on success, -1 on allocation failure. */
@@ -76,30 +81,22 @@ int  tpeg_enc_add_incident(tpeg_enc_t *e, unsigned int gen_time,
                            unsigned char version, const here_incident_t *inc);
 
 /*
- * Append one real-time flow segment as a TFP message (Shape A: single link,
- * absolute OpenLR location). The current speed (km/h) and a jam/LOS level are
- * derived from the HERE flow item. Returns 0 on success, -1 if skipped.
- */
-int  tpeg_enc_add_flow(tpeg_enc_t *e, unsigned int gen_time,
-                       unsigned char version, const here_flow_t *fl);
-
-/*
  * Merge the parsed HERE flow segments into native-style multi-step TMC chains
  * and append one TFP FlowVector message per chain. HERE returns granular
  * single-step (extent=1) TMC references that mostly fail on-device resolution;
  * consecutive same-direction locationIds are the same road, so they are
  * concatenated into a primary + extent reference (mirroring native TomTom's
- * 1..30 extents) with one FlowVectorSection per step. Prefer this over calling
- * tpeg_enc_add_flow per item. Returns the number of messages written.
+ * 1..30 extents). Returns the number of messages written.
  *
- * ref_lat/ref_lon is the car position. When the candidate chains exceed the
- * single-frame budget, the nearest chains (by OLR-decoded coordinate) are
- * emitted first so the roads on the visible map are always covered — native
- * TomTom likewise prioritises flow closest to the vehicle.
+ * items is a list of pointers, so results kept in separate pools (the cached
+ * circle and route corridor) are emitted together without copying. When the
+ * chains exceed the budget they are emitted by focus_cost_km: the visible map
+ * first, then the guidance route, then ahead of the car, the sides, and behind
+ * — native TomTom likewise prioritises flow closest to the vehicle.
  */
-int  tpeg_enc_add_flows(tpeg_enc_t *e, unsigned int gen_time,
-                        unsigned char version, const here_flow_t *flows, int n,
-                        double ref_lat, double ref_lon);
+int  tpeg_enc_add_flow_items(tpeg_enc_t *e, unsigned int gen_time,
+                             unsigned char version, const here_flow_t *const *items, int n,
+                             const traffic_focus_t *focus);
 
 /* Backpatch the envelope length. Call once, after all messages. */
 void tpeg_enc_finish(tpeg_enc_t *e);
