@@ -20,35 +20,23 @@ extern "C" {
 #endif
 
 #define HERE_OLR_MAX   512   /* base64 OpenLR is short (<100B) but be generous */
+/* Flow keeps only the OLR prefix: nothing encodes flow by OpenLR, and the
+ * first coordinate needs 13 bytes = 18 base64 chars. Halves here_flow_t, so a
+ * whole city circle can stay cached between polls. */
+#define HERE_FLOW_OLR_MAX 32
 #define HERE_DESC_MAX  160
 #define HERE_TYPE_MAX   48
 #define HERE_CRIT_MAX   16
 #define HERE_TIME_MAX   32
-#define HERE_MAX_SUBSEG 12   /* cap so multi-section msg component lengths stay <128B */
-
-/* One HERE currentFlow.subSegments[] entry — a metric sub-range of the TMC
- * location with its own flow status. Emitted as one TPEG FlowVectorSection so
- * our stream mirrors native TomTom's multi-section flow (see tpeg_enc_add_flow). */
-typedef struct {
-    double length;            /* sub-segment length (m)                     */
-    double jam_factor;        /* 0.0 (free) .. 10.0 (blocked)               */
-    double speed;             /* current speed (m/s)                        */
-    double free_flow;         /* free-flow speed (m/s)                      */
-} here_subseg_t;
 
 /* One real-time flow segment. */
 typedef struct {
-    char   olr[HERE_OLR_MAX]; /* base64 OpenLR location reference           */
+    char   olr[HERE_FLOW_OLR_MAX]; /* base64 OpenLR reference, prefix only   */
     double length;            /* segment length (m)                         */
     double jam_factor;        /* 0.0 (free) .. 10.0 (blocked)               */
     double speed;             /* current speed (m/s)                        */
     double free_flow;         /* free-flow speed (m/s)                      */
     int    has_olr;           /* 1 if olr was present                       */
-    /* currentFlow.subSegments[]: metric breakdown of the flow along the TMC
-     * location. When >=2 present, the encoder emits a native-style multi-section
-     * FlowVector (one section per sub-segment) instead of a single section.     */
-    int          n_subseg;
-    here_subseg_t subseg[HERE_MAX_SUBSEG];
     /* TMC location reference (location.tmc). The head unit resolves TMC
      * location codes natively but cannot decode OpenLR, so only TMC-referenced
      * flow renders. Populated only when HERE returns a tmc object.            */
