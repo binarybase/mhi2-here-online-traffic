@@ -4,33 +4,80 @@ here.key
 tomtom.key
 .here_key
 .tomtom_key
+.env
+.env.*
+!.env.example
+# Google Cloud credentials (service-account JSON for Places / Speech-to-Text)
+google_stt*.json
+stellarstores-*.json
+# any downloaded service-account key: <project>-<12 hex>.json
+*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].json
+*service-account*.json
+*credentials*.json
+client_secret*.json
+# private keys / certificate stores
+*.pem
+*.p12
+*.pfx
+# relay-install output: Audi's core backend.json, contains Audi's built-in
+# MBB credentials (normally under backend/build/, listed here in case it is copied)
+backend.json
+backend.json.stock
 
-# ── Proprietary Audi firmware (extract your own; do not redistribute) ────
+# ── Account / billing exports (HERE usage reports carry org + app IDs) ───
+REPORT-*
+*.csv
+
+# ── Proprietary Audi firmware & content (extract your own; do not redistribute)
 firmware/
 *.jar
+*.jxe
+*.ifs
+*.so
 *.kzb
+# javassist output tree (patched Audi classes)
+/de/
 
-# ── Captured third-party API data (HERE/TomTom responses) ────────────────
+# ── Car captures: esotrace logs, TPEG dumps, relay captures, voice ────────
+# (traces and inventories carry the VIN, part numbers and GPS positions)
+**/*.esotrace
 backend/samples/
+backend/trace/
+backend/analysis_*/
+backend/screenshots/
 *.tpg
 traffic_data.*
+mbb_inventory.xml
+mbb_cap_*
+*.spx
+*.spxb
+*.pcm
+*.ogg
+*.wav
+
+# ── Analysis tools + reference docs (derived from firmware / ISO PDFs) ───
+tools/
+backend/docs/
+docs/
+*.pdf
 
 # ── Build artifacts ──────────────────────────────────────────────────────
 build/
+build_poi/
+build_hmi/
 backend/build/
 backend/thirdparty/
 *.o
 *.class
 
-# ── OS / editor ──────────────────────────────────────────────────────────
+# ── OS / editor / local notes ────────────────────────────────────────────
 .DS_Store
-.env
-.env.local
-**/*.esotrace
+.vscode/
+.idea/
+*.swp
+.claude/settings.local.json
 *.log
-*.jpeg
-*.pdf
-tools/
-backend/docs/
-docs/
 *.txt
+*.jpeg
+*.jpg
+*.heic
