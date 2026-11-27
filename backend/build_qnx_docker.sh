@@ -35,8 +35,8 @@ INC="-I. -I$TP/mbedtls/include"
 [ -f "$TP/libmbedcrypto.a" ] || { echo "ERROR: $TP/libmbedcrypto.a missing (vendor mbedTLS first)"; echo "EXIT:1"; exit 1; }
 
 # C++ and C translation units that make up the backend.
-CXX_SRCS="traffic_backend.cpp here_fetch.cpp tls_mbedtls.cpp"
-C_SRCS="here_source.c tpeg_encode.c"
+CXX_SRCS="traffic_backend.cpp here_fetch.cpp https_client.cpp http_util.cpp log.cpp tls_mbedtls.cpp google_auth.cpp google_places.cpp poi_service.cpp mbb_relay.cpp mbb_local.cpp web_util.cpp rhmi_news.cpp rhmi_weather.cpp"
+C_SRCS="here_source.c tpeg_encode.c traffic_focus.c poi_search.c json_util.c util.c"
 
 OBJS=""
 RC=0

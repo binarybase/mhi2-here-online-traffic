@@ -23,8 +23,11 @@ BIN_NAME="traffic_backend"
 BUILD_DIR="build"
 
 # All translation units that make up the backend (compiled on the QNX VM).
-SRCS=(traffic_backend.cpp here_fetch.cpp tls_mbedtls.cpp here_source.c tpeg_encode.c)
-HDRS=(here_source.h here_fetch.h tls_stream.h tpeg_encode.h jsmn.h)
+SRCS=(traffic_backend.cpp here_fetch.cpp https_client.cpp http_util.cpp log.cpp tls_mbedtls.cpp google_auth.cpp google_places.cpp poi_service.cpp mbb_relay.cpp mbb_local.cpp web_util.cpp rhmi_news.cpp rhmi_weather.cpp here_source.c tpeg_encode.c traffic_focus.c poi_search.c json_util.c util.c)
+HDRS=(here_source.h here_fetch.h https_client.h http_util.h log.h tls_stream.h tpeg_encode.h traffic_focus.h poi_search.h json_util.h util.h google_auth.h google_places.h poi_service.h mbb_relay.h mbb_local.h mutex_lock.h web_util.h rhmi_news.h rhmi_weather.h jsmn.h)
+# Everything but main(): linked into the host tests that need the full stack.
+LIB_SRCS=()
+for s in "${SRCS[@]}"; do [ "$s" = traffic_backend.cpp ] || LIB_SRCS+=("$s"); done
 
 # mbedTLS on the QNX VM (built once for mmi-webradio). Reused verbatim.
 MBED_INC="${MBED_INC:-/tmp/mbedtls/include}"
@@ -114,6 +117,20 @@ deploy() {
     else
         echo "WARN: ../here.key not found — backend will serve empty TPEG only"
     fi
+    # Google credentials (POI search, voice search, place names): a
+    # service-account JSON (google_auth_load accepts nothing else).
+    # GOOGLE_STT_CRED=<file> overrides ../google_stt.json / ../google_stt.key.
+    local stt_cred="${GOOGLE_STT_CRED:-}"
+    [ -n "${stt_cred}" ] || for c in "${here}/../google_stt.json" "${here}/../google_stt.key"; do
+        [ -f "$c" ] && { stt_cred="$c"; break; }
+    done
+    if [ -n "${stt_cred}" ] && [ -f "${stt_cred}" ]; then
+        scp -O "${stt_cred}" "${MHI2}:/mnt/app/armle/etc/google_stt.key"
+        ssh "${MHI2}" "chmod 600 /mnt/app/armle/etc/google_stt.key && echo stt_cred_ok"
+    else
+        echo "WARN: no Google STT credentials (GOOGLE_STT_CRED, ../google_stt.json or ../google_stt.key)"
+        echo "      — POI voice search will report recognition failed"
+    fi
     ssh "${MHI2}" "echo deploy_ok"
 }
 
@@ -159,7 +176,7 @@ autostart_remove() {
 # Host-side unit test of the HERE JSON parser against captured samples.
 here_test() {
     echo "== building + running HERE parser test (host) =="
-    cc -O2 -Wall -o /tmp/here_test here_test.c here_source.c
+    cc -O2 -Wall -o /tmp/here_test here_test.c here_source.c json_util.c util.c -lm
     /tmp/here_test samples/flow.json samples/incidents.json
 }
 
@@ -167,10 +184,131 @@ here_test() {
 # real HERE OpenLR fixtures and validates it back through the Python parser.
 enc_test() {
     echo "== building + running TPEG encoder test (host) =="
-    cc -std=c99 -O2 -Wall -Wextra -I. tpeg_encode_test.c tpeg_encode.c -o /tmp/tpeg_enc_test
+    cc -std=c99 -O2 -Wall -Wextra -I. tpeg_encode_test.c tpeg_encode.c traffic_focus.c util.c -lm -o /tmp/tpeg_enc_test
     /tmp/tpeg_enc_test /tmp/out.tpg
     echo "== validating with tpeg_parse.py =="
     python3 tools/tpeg_parse.py /tmp/out.tpg
+}
+
+# Host-side test of the heading/route focus (request parsing, ranking, polyline).
+focus_test() {
+    echo "== building + running heading/route focus test (host) =="
+    cc -std=c99 -O2 -Wall -Wextra -I. focus_test.c traffic_focus.c tpeg_encode.c util.c -lm -o /tmp/focus_test
+    /tmp/focus_test
+}
+# Host-side test of the online POI search: Google Places reply (built in) -> bundle XML,
+# then (if the firmware jars are available) through the head unit's OWN parser
+# (service.dsi.poi XmlManagerNanoParser) via tools/poi_oracle.
+# LSD_JAR = a jar/dir with the org.dsi.ifc.online.* classes (extracted lsd.jxe).
+poi_test() {
+    echo "== building + running POI search test (host) =="
+    cc -std=c99 -O2 -Wall -Wextra -I. poi_search_test.c poi_search.c json_util.c util.c -lm -o /tmp/poi_test
+    /tmp/poi_test /tmp/poi_test.xml /tmp/poi_test_voice.xml
+
+    local fw="../firmware" jh="${JH:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}"
+    local poi_jar="${fw}/service.dsi.poi_1.0.0.20181126-1131.jar"
+    local util_jar="${fw}/service.lib.util_2.7.4.20181126-1130.jar"
+    local lsd="${LSD_JAR:-/tmp/lsd_all}"
+    if [ ! -f "${poi_jar}" ] || [ ! -f "${util_jar}" ] || [ ! -e "${lsd}" ]; then
+        echo "== SKIP oracle: need ${poi_jar}, ${util_jar} and LSD_JAR (${lsd}) =="
+        return 0
+    fi
+    echo "== validating with the bundle's XmlManagerNanoParser =="
+    local cp="${poi_jar}:${util_jar}:${lsd}" out=/tmp/poi_oracle
+    rm -rf "${out}"; mkdir -p "${out}"
+    "${jh}/bin/javac" -nowarn -d "${out}" -cp "${cp}" \
+        tools/poi_oracle/stubs/de/eso/util/logging/Logger.java \
+        tools/poi_oracle/stubs/arc/Plugin.java tools/poi_oracle/PoiXmlCheck.java
+    "${jh}/bin/java" -cp "${out}:${cp}" PoiXmlCheck /tmp/poi_test.xml
+    "${jh}/bin/java" -cp "${out}:${cp}" PoiXmlCheck /tmp/poi_test_voice.xml
+}
+
+# Host test of the Audi connect relay's URL rewriting + header filtering.
+relay_test() {
+    echo "== building + running MBB relay test (host) =="
+    local mbed
+    mbed=$(brew --prefix mbedtls@3 2>/dev/null || brew --prefix mbedtls 2>/dev/null)
+    c++ -std=gnu++11 -O2 -Wall -I. -I"${mbed}/include" \
+        mbb_relay_test.cpp "${LIB_SRCS[@]}" \
+        -L"${mbed}/lib" -lmbedtls -lmbedx509 -lmbedcrypto -lz -o /tmp/mbb_relay_test
+    DYLD_LIBRARY_PATH="${mbed}/lib" /tmp/mbb_relay_test samples/mbb_servicelist_2026.xml
+}
+
+# Point the head unit's Audi connect core at the relay (mbb_relay.h): a
+# corepath override /mnt/ols/core_services/backend.json, generated from the
+# core bundle's own META-INF/config/backend.json with only the Live profile's
+# ServiceList/VehicleRegistration host changed. Takes effect after an MMI
+# restart; relay-remove (and a restart) returns to the stock file.
+CORE_JAR="${here}/../firmware/service.core.registration_1.0.0.20181126-1131.jar"
+RELAY_FROM='https://$(REGION)-mib2high-mbbservices.audi-connect.de'
+RELAY_TO="http://${RELAY_PUBLIC:-10.173.189.1}:8100"
+relay_install() {
+    echo "== installing Audi connect relay override (backend.json) =="
+    [ -f "${CORE_JAR}" ] || { echo "ERROR: ${CORE_JAR} missing (copy it from the car)"; return 1; }
+    mkdir -p "${BUILD_DIR}"
+    # Contains Audi's built-in T0 credentials: build/ only, never committed.
+    unzip -p "${CORE_JAR}" META-INF/config/backend.json > "${BUILD_DIR}/backend.json.stock"
+    local n
+    n=$(grep -c -F "${RELAY_FROM}" "${BUILD_DIR}/backend.json.stock" || true)
+    [ "${n}" = "2" ] || { echo "ERROR: expected 2 Live-profile URLs, found ${n}"; return 1; }
+    python3 -I -c 'import sys; s=open(sys.argv[1]).read(); open(sys.argv[2],"w").write(s.replace(sys.argv[3], sys.argv[4]))' \
+        "${BUILD_DIR}/backend.json.stock" "${BUILD_DIR}/backend.json" "${RELAY_FROM}" "${RELAY_TO}"
+    diff "${BUILD_DIR}/backend.json.stock" "${BUILD_DIR}/backend.json" || true
+    ssh "${MHI2}" "mkdir -p /mnt/ols/core_services"
+    scp -O "${BUILD_DIR}/backend.json" "${MHI2}:/mnt/ols/core_services/backend.json"
+    ssh "${MHI2}" "ls -la /mnt/ols/core_services/backend.json && echo relay_override_ok"
+    echo "Restart the MMI to load it (the backend must be the relay build: ./build.sh all-docker)."
+}
+
+# Host test of the local Audi connect apps (Czech news, weather): offline
+# checks against samples/news, or `./build.sh rhmi-test live '<target>'` to run
+# one request against the real sites.
+rhmi_test() {
+    echo "== building + running local app test (host) ==" >&2
+    local mbed
+    mbed=$(brew --prefix mbedtls@3 2>/dev/null || brew --prefix mbedtls 2>/dev/null)
+    c++ -std=gnu++11 -O2 -Wall -I. -I"${mbed}/include" \
+        rhmi_test.cpp "${LIB_SRCS[@]}" \
+        -L"${mbed}/lib" -lmbedtls -lmbedx509 -lmbedcrypto -lz -o /tmp/rhmi_test
+    DYLD_LIBRARY_PATH="${mbed}/lib" /tmp/rhmi_test "$@"
+}
+
+# Static PNGs for the weather page (icons, radar background, legend):
+# generated on the host (Pillow + rsvg-convert), copied to the car.
+WEATHER_DIR=/mnt/app/armle/etc/weather
+weather_assets() {
+    echo "== generating + deploying weather assets =="
+    python3 assets/make_weather_assets.py "${BUILD_DIR}/weather"
+    ssh "${MHI2}" "mount -uw /mnt/app && mkdir -p ${WEATHER_DIR}"
+    scp -O "${BUILD_DIR}"/weather/*.png "${MHI2}:${WEATHER_DIR}/"
+    ssh "${MHI2}" "ls ${WEATHER_DIR} | grep -c png"
+}
+
+# Serve Audi connect news / weather data locally (flags read per request).
+apps_on() {
+    ssh "${MHI2}" "touch /mnt/persist/mbb_news_cz /mnt/persist/mbb_weather_cz && ls -la /mnt/persist/mbb_*"
+}
+apps_off() {
+    ssh "${MHI2}" "rm -f /mnt/persist/mbb_news_cz /mnt/persist/mbb_weather_cz && echo 'Audi news/weather data restored'"
+}
+
+# Google Earth (satellite map) licence: while the flag exists the relay adds the
+# licensed satellitemaps_v1 service to the service list (checked per request, no
+# backend restart). The imagery needs the patched libearthmobile.so
+# (mhi2-ui-redesign). MMI restart afterwards so the HMI reloads the list.
+ge_on() {
+    ssh "${MHI2}" "touch /mnt/persist/ge_bridge && echo 'satellite map licence on'"
+    echo "Now restart the MMI so the service list is reloaded."
+}
+ge_off() {
+    ssh "${MHI2}" "rm -f /mnt/persist/ge_bridge && echo 'satellite map licence off'"
+    echo "Restart the MMI to drop the satellite map service again."
+}
+
+relay_remove() {
+    echo "== removing Audi connect relay override =="
+    ssh "${MHI2}" "rm -f /mnt/ols/core_services/backend.json && echo removed"
+    echo "Restart the MMI to return to the stock backend.json."
 }
 
 # Host build of the full backend against Homebrew mbedTLS (for local testing).
@@ -201,8 +339,19 @@ case "${cmd}" in
     status)             status ;;
     here-test)          here_test ;;
     enc-test)           enc_test ;;
+    focus-test)         focus_test ;;
+    poi-test)           poi_test ;;
+    relay-test)         relay_test ;;
+    relay-install)      relay_install ;;
+    relay-remove)       relay_remove ;;
+    rhmi-test)          shift; rhmi_test "$@" ;;
+    weather-assets)     weather_assets ;;
+    apps-on)            apps_on ;;
+    ge-on)              ge_on ;;
+    ge-off)             ge_off ;;
+    apps-off)           apps_off ;;
     host-build)         host_build ;;
     autostart-install)  autostart_install ;;
     autostart-remove)   autostart_remove ;;
-    *) echo "Usage: $0 <compile|compile-docker|compile-docker-clean|deploy|all|all-docker|start|stop|restart|log|status|here-test|enc-test|host-build|autostart-install|autostart-remove>"; exit 2 ;;
+    *) echo "Usage: $0 <compile|compile-docker|compile-docker-clean|deploy|all|all-docker|start|stop|restart|log|status|here-test|enc-test|focus-test|poi-test|relay-test|relay-install|relay-remove|rhmi-test|weather-assets|apps-on|apps-off|ge-on|ge-off|host-build|autostart-install|autostart-remove>"; exit 2 ;;
 esac
