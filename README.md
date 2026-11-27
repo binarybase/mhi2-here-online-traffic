@@ -1,42 +1,190 @@
 # mhi2-here-online-traffic
 
-Restore live online traffic on an **Audi MHI2 (CLU7, QNX 6.5 / ARMv7)** head unit
-in regions the factory backend refuses to serve (e.g. Croatia), using
-**[HERE Traffic API v7](https://docs.here.com/traffic-api)** as the data source
-— **fully independent of Audi Connect**.
+Keeps the online features of an **Audi MHI2 (CLU7, QNX 6.5 / ARMv7)** head unit
+working after Audi/VW stopped serving them. It started as live online traffic for
+regions the factory backend refuses (e.g. Croatia). It now also covers online POI
+search, the Audi connect menu, and locally served news and weather apps.
 
-The factory `createTrafficSession` call returns HTTP 502 whenever the session
-country is `HR`, and more generally it depends on Audi's service-discovery
-(`serviceList`) backend, which is unreachable without an active Audi Connect
-data subscription. This project works around both by:
+Two kinds of components work together:
 
-1. **Patching the online-traffic OSGi bundle** so the session is **minted
-   locally** (no Audi `serviceList` round-trip) and the traffic data feed is
-   redirected to a small server we control, with AES disabled so the wire
-   protocol is plain `gzip(XML)` request / raw TPEG response.
-2. **Running a native on-device backend** (QNX C++) that fetches real traffic
-   from HERE (flow + incidents) over TLS and re-encodes it into the TPEG2
-   stream the head unit's decoder (`libTpegBusinessLogic`) already understands.
+1. **Bytecode patches** (javassist, class version 46, all **flag-gated**): small,
+   additive edits to the head unit's own Java code. Each one redirects a call to our
+   backend while a flag file exists on the car. Without the flag, the unit behaves
+   exactly as stock.
+2. **A native backend** (`backend/`, C/C++ for QNX) that runs **on the head unit**.
+   It fetches the data from HERE / Google / public sources over modern TLS (mbedTLS)
+   and returns it in the formats the head unit already understands (TPEG2, Audi's
+   POI XML, remote-HMI XML).
 
-> **Status (2026-10-06):** deployed and **road-tested working** on the car — the
-> head unit mints its traffic session locally and renders live HERE traffic with
-> Audi Connect's `serviceList` unreachable. The native backend fetches HERE over
-> mbedTLS and emits a valid TPEG2 stream on-device. See
-> [Project status](#project-status).
+> **Not affiliated with Audi, Volkswagen Group, HERE, Google or TomTom.** This is
+> independent research. No firmware, API keys or credentials are part of this
+> repository (see [What is not in this repository](#what-is-not-in-this-repository)).
 
 ---
 
-## ⚠️ Legal / safety
+## Features and status
 
-- This is an independent research project. It is **not** affiliated with or
-  endorsed by Audi, Volkswagen Group, HERE, or TomTom.
-- **No proprietary firmware is included.** You must extract the Audi bundle jars
-  (`service.onlinetraffic_*.jar`, `service.lib.util_*.jar`) from *your own*
-  device. They are gitignored here.
-- **No API keys are included.** Provide your own HERE key (see below).
-- Modifying your head unit can break navigation and is entirely at your own
-  risk. Test on the bench, keep backups, and comply with HERE's API terms and
-  your local regulations.
+| Feature | How | Status |
+|---------|-----|--------|
+| **Live online traffic** | Bundle patch mints the traffic session locally and sends `getMessages` to the backend. The backend fetches HERE Traffic v7 flow + incidents and encodes TPEG2. | Road-tested |
+| Heading- and route-aware traffic | Query areas lean ahead of the car. With guidance on, HERE corridors along the route (refined with HERE Routing v8). Results are cached to keep HERE usage low. | Deployed |
+| **Online POI search** (text + voice) | `service.dsi.poi` patch → backend `/poi/` → Google Places (New). Voice: Speex audio → Google Speech-to-Text. | Working on the car |
+| **Audi connect menu** | VW's servers refuse TLS 1.0, the only version the head unit speaks. The backend relays it over TLS 1.2 (ports 8100/8101) and keeps the licences of our own services active. | Working on the car |
+| Czech news + weather apps | Audi connect's news / weather apps answered locally: Czech RSS feeds; Open-Meteo forecast + ČHMÚ radar | Deployed, on-screen check pending |
+| Audi connect without VW | Backend answers the service list itself (`mbb_local`) | Emulator only |
+| "Use only while not driving" disclaimer | HMI boot-classpath patch (`PatchConnectDisclaimer`) | Built and verified, not deployed |
+| Google Earth satellite map licence | Relay re-adds `satellitemaps_v1` to the service list. Imagery also needs a patched `libearthmobile.so` (separate project). | Experimental |
+| Weather alerts on the map (TPEG-TEC) | Analysis only | Planned |
+
+---
+
+## Architecture
+
+```
+Head unit (J9 JVM, patched bundles)                       traffic_backend (native QNX, on the head unit)
+                                                            binds the car's AP address 10.173.189.1
+  online traffic  ── getMessages (gzip XML, plain HTTP) ──►  :8099 /traffic ── HTTPS ──► HERE Traffic v7 (+ Routing v8)
+                  ◄────────────── TPEG2 ─────────────────                     (flow + incidents, TMC/OpenLR)
+  POI search      ── GET /poi/<service>?…  ─────────────►  :8099 /poi     ── HTTPS ──► Google Places / Speech-to-Text
+  Audi connect    ── plain HTTP (Digest auth) ──────────►  :8100 / :8101  ── TLS 1.2 ─► VW MBB servers
+                                                            (news/weather data answered locally when flagged)
+```
+
+The head unit resolves **TMC** location codes natively but **cannot decode OpenLR**,
+so only TMC-referenced flow and incidents render. That constraint shapes the encoder.
+The TPEG2 wire format is documented byte by byte in
+[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) and at the top of
+[backend/tpeg_encode.h](backend/tpeg_encode.h).
+
+---
+
+## What is not in this repository
+
+These are kept out on purpose (see [.gitignore](.gitignore)). You need your own copies:
+
+| Not included | Why | What you need |
+|--------------|-----|---------------|
+| Audi firmware bundles, `lsd.jxe`, `.so` libraries | Proprietary | Copy them from **your own** car into `./firmware/` |
+| API keys and credentials | Secrets | Your own HERE key and Google service account (below) |
+| Generated `backend.json` (relay install) | Contains Audi's built-in credentials | Generated by `relay-install` into `backend/build/` |
+| Captured esotrace logs, TPEG dumps, voice samples, screenshots | Contain VIN, positions, voice | Capture your own (see below) |
+| `backend/samples/`, `backend/tools/`, `backend/docs/` | Captured third-party data, firmware-derived tables, ISO PDFs | Needed only by some host tests |
+| `backend/thirdparty/` (mbedTLS) | Built artefact | Build mbedTLS 3.6.7 with the same toolchain |
+
+---
+
+## Prerequisites
+
+- **HERE API key** (free tier at <https://platform.here.com>, Access Manager → Apps →
+  API key). Used for traffic only.
+- **Google Cloud service account** with **Places API (New)** and **Cloud
+  Speech-to-Text** enabled (POI search, voice search, the area name on the weather page).
+  The backend signs its own JWT. No API key is needed.
+- **Firmware jars from your car** in `./firmware/`:
+  - `service.onlinetraffic_1.0.0.*.jar`: traffic patch
+  - `service.dsi.poi_1.0.0.*.jar`, `service.core.registration_1.0.0.*.jar`,
+    `service.http_1.0.0.*.jar`, `service.lib.util_2.7.4.*.jar`: POI patch, relay install
+- **JDK 21** + [javassist](https://www.javassist.org/) (fetched automatically to
+  `/tmp/patchlib/`). The disclaimer patch uses a **Zulu 8** JDK and a jar converted
+  from the car's `/ifs/lsd.jxe` (`MHI2_FW_HOME`, `LSD_JAR`).
+- **QNX 6.5 ARMv7 cross-toolchain**: the Docker image `qnx65-armv7-toolchain:8.5`
+  (GCC 8.5, preferred) or the legacy QNX SDP 6.5 QEMU VM (GCC 4.4). Put an mbedTLS
+  3.6.7 build for the same target in `backend/thirdparty/`.
+- **Host tests**: a C compiler, Python 3, Homebrew `mbedtls`.
+- **SSH to the head unit**: an alias `mhi2w` → `root@10.173.189.1` over the car's
+  Wi-Fi. `scp` to the car needs `-O`.
+
+### Keys and credentials
+
+All of these paths are gitignored. Never commit them.
+
+| Secret | Local file (repo root) | On the car |
+|--------|------------------------|------------|
+| HERE API key | `here.key` | `/mnt/app/armle/etc/here.key` |
+| Google service-account JSON | `google_stt.json`, or `GOOGLE_STT_CRED=<file>` | `/mnt/app/armle/etc/google_stt.key` |
+
+```bash
+umask 077 && printf '%s' 'YOUR_HERE_KEY' > here.key
+cp ~/Downloads/<your-project>-<id>.json google_stt.json
+```
+`cd backend && ./build.sh deploy` copies both to the car (`chmod 600`).
+
+---
+
+## Build and deploy
+
+### Native backend (`cd backend`)
+```bash
+./build.sh compile-docker      # cross-compile with the GCC 8.5 Docker toolchain (preferred)
+./build.sh deploy              # copy binary + keys to the car
+./build.sh all-docker          # both
+./build.sh autostart-install   # start on boot via lsd.sh (idempotent, backed up); autostart-remove undoes it
+./build.sh start|stop|restart|log|status
+./build.sh compile             # legacy: QNX VM build
+./build.sh host-build          # host build against Homebrew mbedTLS, for local runs
+```
+
+### Online traffic (root)
+```bash
+./backend/here_probe.sh        # validate the HERE key (Zagreb; or <lat> <lon> <radius_m>)
+./build.sh                     # patch service.onlinetraffic → build/, verify class version 46
+DEPLOY=1 ./build.sh            # back up .orig on the car, deploy, then reboot
+REDIRECT_URL=none ./build.sh   # HR→SI remap only, no redirect
+REDIRECT_URL=none CAPTURE_LATLON=46.0569,14.5058 ./build.sh   # capture a stock TPEG sample
+```
+
+### Online POI search (root)
+```bash
+./build_poi.sh                 # patch service.dsi.poi → build_poi/, verify
+DEPLOY=1 ./build_poi.sh        # deploy + create the flag, then reboot
+```
+
+### Audi connect relay, news and weather (`cd backend`)
+```bash
+./build.sh relay-install       # corepath override → relay ports; MMI restart (relay-remove undoes it)
+./build.sh weather-assets      # generate + copy weather PNGs (Pillow, rsvg-convert)
+./build.sh apps-on             # serve news + weather locally (apps-off = Audi's data)
+./build.sh ge-on               # satellite-map licence flag (ge-off), MMI restart
+```
+
+### Disclaimer patch (root)
+```bash
+./build_disclaimer.sh          # build + verify build_hmi/connect_disclaimer.jar
+CHECK=1  ./build_disclaimer.sh # also load it in a separate J9 on the car
+DEPLOY=1 ./build_disclaimer.sh # install, add to lsd.sh, create the flag; REMOVE=1 undoes it
+```
+
+Bundle patches take effect after a **reboot** (OSGi loads bundles at boot). Service
+list and HMI changes take effect after an **MMI restart**.
+
+### Runtime switches on the car
+
+Each feature is controlled by a flag file. Remove it and the unit behaves as stock.
+
+| Flag file | Effect | Read |
+|-----------|--------|------|
+| `/mnt/persist/traffic_backend_here` | Traffic: local session + our backend, AES off | per request |
+| `/mnt/persist/poi_backend_here` | POI search via the backend | per request |
+| `/mnt/persist/mbb_news_cz`, `/mnt/persist/mbb_weather_cz` | Local news / weather data | per request |
+| `/mnt/persist/mbb_local` | Answer Audi connect without contacting VW | per request |
+| `/mnt/persist/ge_bridge` | Add the satellite-map licence to the service list | at MMI start |
+| `/mnt/persist/no_connect_disclaimer` | Skip the "while driving" disclaimer | at MMI start |
+
+---
+
+## Host tests (`cd backend`)
+
+| Command | Needs |
+|---------|-------|
+| `./build.sh focus-test` | nothing (heading/route ranking, HERE flexible polyline) |
+| `./build.sh poi-test` | nothing; the Java oracle step also needs the POI/util jars and `LSD_JAR` |
+| `./build.sh enc-test` | `backend/tools/tpeg_parse.py` (not published) |
+| `./build.sh here-test` | `backend/samples/flow.json`, `incidents.json` (capture with `here_probe.sh`) |
+| `./build.sh relay-test` | `backend/samples/mbb_servicelist_2026.xml` (a service list from your car) |
+| `./build.sh rhmi-test` | `backend/samples/news/` (captured app formats); `rhmi-test live <target>` hits the real sites |
+
+Replay a captured request on the host:
+`traffic_backend -k ../here.key -M getMessages.xml out.tpg`.
 
 ---
 
@@ -44,124 +192,44 @@ data subscription. This project works around both by:
 
 | Path | Purpose |
 |------|---------|
-| `PatchOnlineTraffic.java` | javassist bytecode patcher for the online-traffic bundle (offline session mint + HR→SI remap, data-URL redirect + null AES key, optional capture mode). |
-| `build.sh` | Builds/verifies (class version 46) and optionally deploys the patched bundle jar. |
-| `backend/traffic_backend.cpp` | Native QNX HTTP server: receives the head unit's `getMessages`, fetches HERE, returns TPEG2. |
-| `backend/here_fetch.{cpp,h}` | HTTPS GET to HERE v7 (flow/incidents) via mbedTLS; learns wall-clock from the `Date` header. |
-| `backend/here_source.{c,h}` | HERE Traffic API v7 flow + incidents JSON parser (OpenLR + TMC refs, jam factor, subsegments). |
-| `backend/tpeg_encode.{c,h}` | HERE structs → decrypted TPEG2 stream (Transport/SNI/TEC/TFP frames, CRCs). |
-| `backend/tls_mbedtls.cpp`, `tls_stream.h` | Minimal TLS stream wrapper over mbedTLS. |
-| `backend/jsmn.h` | Minimal MIT-licensed JSON tokenizer (vendored). |
-| `backend/here_test.c`, `tpeg_encode_test.c` | Host unit tests (parser; encoder round-trip). |
-| `backend/here_probe.sh` | Validates a HERE key and captures a real flow/incidents sample (key redacted). |
-| `backend/build.sh` | Cross-compile (Docker GCC 8.5 **or** legacy QNX VM), deploy, autostart, and host-test helpers. |
-| `backend/build_qnx_docker.sh` | Container-side cross-build run inside the GCC 8.5 QNX toolchain image. |
-| `backend/tools/` | Python analysis helpers (`tpeg_parse.py` reference parser, TMC/OLR scanners). |
+| `PatchOnlineTraffic.java`, `build.sh` | Traffic bundle patch: local session mint, HR→SI remap, redirect + null AES key, capture mode |
+| `PatchPoiSearch.java`, `build_poi.sh` | POI bundle patch: text, category and voice search → backend |
+| `PatchConnectDisclaimer.java`, `build_disclaimer.sh` | HMI patch that skips the Audi connect disclaimer |
+| `backend/traffic_backend.cpp` | `main()`: server loop (one thread per connection), traffic cache, `getMessages` → TPEG2 |
+| `backend/here_fetch.*`, `here_source.*` | HERE Traffic v7 / Routing v8 requests; JSON → flat structs (TMC + OpenLR) |
+| `backend/tpeg_encode.*`, `traffic_focus.*` | TPEG2 encoder (Transport/SNI/TEC/TFP, CRCs); heading/route aiming and ranking |
+| `backend/google_auth.*`, `google_places.*`, `poi_service.*`, `poi_search.*` | Service-account OAuth; Places / Speech-to-Text; `/poi/` handling; Audi POI XML |
+| `backend/mbb_relay.*`, `mbb_local.*` | Audi connect TLS relay, licence rewrite, local service list |
+| `backend/rhmi_news.*`, `rhmi_weather.*`, `assets/` | Local news and weather apps; weather PNG generator |
+| `backend/https_client.*`, `http_util.*`, `tls_mbedtls.cpp`, `tls_stream.h` | Outbound HTTPS (mbedTLS), HTTP/socket/gzip helpers |
+| `backend/util.*`, `json_util.*`, `web_util.*`, `log.*`, `mutex_lock.h`, `jsmn.h` | Shared helpers, JSON (jsmn), logging |
+| `backend/*_test.c*` | Host tests |
+| `backend/build.sh`, `build_qnx_docker.sh` | Cross-build, deploy, run control, host tests |
+| `docs/HOW_IT_WORKS.md` | How the traffic path works, TPEG2 format, diagnostics |
+| `CLAUDE.md` | Detailed engineering notes (device facts, protocol findings, tuned constants) |
 
 ---
 
-## Prerequisites
+## Legal / safety
 
-- **HERE API key** — free tier at <https://platform.here.com>
-  (Access Manager → Apps → create API key). Save it *without* committing:
-  ```bash
-  umask 077 && printf '%s' 'YOUR_HERE_KEY' > here.key
-  ```
-- **Audi firmware jars** from your device, placed in `./firmware/`:
-  - `service.onlinetraffic_1.0.0.*.jar`
-  - `service.lib.util_2.7.4.*.jar` (needed only for capture mode)
-- **JDK** (8–21) + [javassist](https://www.javassist.org/) for the patcher.
-- **Native backend cross-toolchain**, either:
-  - **Docker GCC 8.5 QNX toolchain** (`qnx65-armv7-toolchain:8.5`) — preferred,
-    no VM; or
-  - **QNX SDP 6.5** (`ntoarmv7-g++`) in a QEMU VM — legacy fallback.
-- SSH access to the head unit (default alias `mhi2w` → `10.173.189.1`).
-
----
-
-## Quick start
-
-### 1. Validate your HERE key
-```bash
-./backend/here_probe.sh                 # Zagreb; or: ./backend/here_probe.sh <lat> <lon> <radius_m>
-```
-
-### 2. Test the HERE parser on the host
-```bash
-cd backend && ./build.sh here-test
-```
-
-### 3. Build the patched bundle
-```bash
-# Remap HR→SI and redirect the feed to the on-device backend (default):
-./build.sh
-
-# Remap only, no redirect:
-REDIRECT_URL=none ./build.sh
-
-# Capture mode — force requests to a busy point to grab a real TPEG sample:
-REDIRECT_URL=none CAPTURE_LATLON=46.0569,14.5058 ./build.sh
-```
-Deploy (backs up the original on the device, then prompts to reboot):
-```bash
-DEPLOY=1 ./build.sh
-```
-
-### 4. Build / deploy the native backend
-```bash
-cd backend
-./build.sh compile-docker    # cross-compile ARM ELF via GCC 8.5 Docker toolchain (preferred)
-./build.sh all-docker        # compile-docker + deploy to car
-./build.sh compile           # legacy: cross-compile on the QNX VM
-./build.sh deploy            # scp binary + here.key to the car
-./build.sh start             # run it
-./build.sh log               # tail the log
-./build.sh autostart-install # start on boot (idempotent, backed up)
-```
-
-The redirect/bypass is gated by a flag file on the car
-(`/mnt/persist/traffic_backend_here`): **present** → local session mint + our
-backend + null AES key; **absent** → stock Audi/TomTom behaviour. Toggling the
-backend URL/key needs no reboot; applying a newly deployed **bundle** does (OSGi
-loads bundles at boot).
-
----
-
-## Architecture
-
-```
-Head unit (JVM online-traffic bundle)
-   │  getMessages (gzip XML, plain HTTP, AES key nulled by patch)
-   ▼
-traffic_backend (native QNX, uap0:8099)
-   │  HTTPS GET /v7/flow + /v7/incidents (locationReferencing=olr)
-   ▼
-HERE Traffic API  ──►  flow segments + incidents (OpenLR)
-   ▲
-   └── re-encoded as TPEG2 ──► back to head unit ──► libTpegBusinessLogic ──► map overlay
-```
-
-HERE returns **OpenLR** location references (the same TISA scheme the decoder
-uses) alongside **TMC** references. Note: this specific head unit resolves **TMC**
-location codes natively but **cannot decode OpenLR**, so only TMC-referenced
-flow/incidents actually render — a constraint that shapes the encoder design.
-
----
-
-## Project status
-
-- [x] Root-cause the `HR` 502 and the session/data protocol
-- [x] Bundle patcher: HR→SI remap, data-URL redirect + null AES key, capture mode
-- [x] **Offline session mint** — independence from Audi Connect `serviceList`
-- [x] Native backend (POSIX sockets + zlib), self-test on device
-- [x] HERE flow + incidents parser (host-tested, cross-compiled for QNX ARM)
-- [x] TLS fetch to HERE from the backend (mbedTLS)
-- [x] TPEG2 encoder (HERE flow/incidents → TPEG2 messages, CRC-validated)
-- [x] GCC 8.5 Docker cross-toolchain (self-contained ELF, no VM)
-- [x] **End-to-end: head unit renders live HERE traffic, deployed & road-tested**
+- Independent research project, **not** affiliated with or endorsed by Audi, Volkswagen
+  Group, HERE, Google or TomTom. Trademarks belong to their owners.
+- No proprietary firmware is included. Extract what you need from your own device and
+  don't redistribute it.
+- Use your own API keys and follow HERE's and Google's terms. Both services bill per
+  request.
+- Modifying a head unit can break navigation or the HMI. Keep the `.orig` backups the
+  scripts create, test on the bench, and use it at your own risk.
 
 ---
 
 ## Credits
 
-- [jsmn](https://github.com/zserge/jsmn) — MIT-licensed JSON tokenizer.
+- [jsmn](https://github.com/zserge/jsmn): MIT-licensed JSON tokenizer (vendored)
+- [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), [javassist](https://www.javassist.org/)
+- HERE [flexible polyline](https://github.com/heremaps/flexible-polyline) encoding (reimplemented)
+- Weather: [Open-Meteo](https://open-meteo.com/), ČHMÚ radar,
+  [Meteocons](https://github.com/basmilius/weather-icons) (MIT),
+  [Natural Earth](https://www.naturalearthdata.com/) (public domain)
+- News: RSS feeds of ČT24, iRozhlas, Seznam Zprávy, Novinky.cz, iDNES.cz, Aktuálně.cz;
+  images via [wsrv.nl](https://wsrv.nl/)
